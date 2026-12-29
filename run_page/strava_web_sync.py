@@ -6,8 +6,11 @@ Why this exists:
     (training_activities list + per-activity streams) still work with a
     logged-in web session, so this script syncs data through those instead.
 
-Login (JWT cookie preferred):
-    STRAVA_JWT                    -> strava_remember_token cookie (~30 days)
+Login (browser cookie jar preferred):
+    STRAVA_COOKIES                -> JSON cookie array/object exported from a
+                                     logged-in browser (strava_remember_token,
+                                     strava_remember_id, _strava4_session, ...)
+    STRAVA_JWT                    -> legacy JWT remember token (fallback)
     STRAVA_EMAIL + STRAVA_PASSWORD -> fallback only; Strava currently blocks
                                       unattended password login (reCAPTCHA)
 
@@ -17,7 +20,7 @@ Endpoints used:
 
 Usage:
     python run_page/strava_web_sync.py --days 7
-    # credentials come from env vars STRAVA_EMAIL/STRAVA_PASSWORD or STRAVA_JWT
+    # credentials come from STRAVA_COOKIES (or STRAVA_JWT / STRAVA_EMAIL+STRAVA_PASSWORD)
 """
 
 import argparse
@@ -185,16 +188,86 @@ def _fetch_streams(client, aid):
     return resp.json()
 
 
-def _login(jwt=None, email=None, password=None):
-    """Log in with a JWT cookie first; password login only as a fallback.
+class _BrowserCookieSession:
+    """WebClient-compatible session restored from a full browser cookie set.
+
+    Since late 2026 strava_remember_token is an encrypted blob (no longer a
+    JWT) and Strava requires the matching strava_remember_id + _strava4_session
+    cookies. WebClient(jwt=...) cannot parse the new token, so restore the
+    entire cookie jar from STRAVA_COOKIES instead.
+    """
+
+    def __init__(self, cookies_json):
+        import requests
+        from bs4 import BeautifulSoup
+
+        raw = json.loads(cookies_json)
+        if isinstance(raw, dict):
+            items = [
+                {"name": k, "value": v, "domain": ".strava.com", "path": "/"}
+                for k, v in raw.items()
+            ]
+        elif isinstance(raw, list):
+            items = raw
+        else:
+            raise ValueError(
+                "STRAVA_COOKIES must be a JSON object or a list of cookie dicts"
+            )
+
+        sess = requests.Session()
+        sess.headers.update({"User-Agent": STREAM_HEADERS["user-agent"]})
+        for c in items:
+            if not c.get("name"):
+                continue
+            sess.cookies.set(
+                c["name"],
+                c["value"],
+                domain=(c.get("domain") or ".strava.com").lstrip("."),
+                path=c.get("path") or "/",
+                secure=bool(c.get("secure", True)),
+            )
+        self._session = sess
+        self._soup_cls = BeautifulSoup
+        self._csrf = None
+
+    @property
+    def csrf(self):
+        if not self._csrf:
+            html = self._session.get("https://www.strava.com/about", timeout=30).text
+            soup = self._soup_cls(html, "html.parser")
+            head = soup.head
+            param = head.find("meta", attrs={"name": "csrf-param"}) if head else None
+            token = head.find("meta", attrs={"name": "csrf-token"}) if head else None
+            if not param or not token:
+                raise RuntimeError("Couldn't find CSRF token on Strava /about")
+            self._csrf = {param["content"]: token["content"]}
+        return self._csrf
+
+
+def _login(cookies=None, jwt=None, email=None, password=None):
+    """Prefer full browser cookies, then legacy JWT, then password fallback.
 
     Note (2026-11): Strava's web login now requires reCAPTCHA and uses a
     one-time-code/Next.js flow. Unattended password login from scripts and CI
-    is rejected (HTTP 403 on /session and /login/request_otp), so the
-    supported path is a browser-refreshed STRAVA_JWT cookie. Password login
-    stays here in case Strava ever relaxes this.
+    is rejected (HTTP 403 on /session and /login/request_otp). Since late
+    2026 the remember token is an encrypted blob bound to _strava4_session,
+    so STRAVA_COOKIES (a JSON cookie jar exported from a logged-in browser)
+    is the supported path.
     """
     failures = []
+    if cookies:
+        try:
+            client = _BrowserCookieSession(cookies)
+            resp = client._session.get(
+                "https://www.strava.com/me", allow_redirects=False, timeout=30
+            )
+            if "/login" in resp.headers.get("Location", ""):
+                raise RuntimeError("cookie session expired or incomplete")
+            print("Web login ok (browser cookies)")
+            return client
+        except Exception as e:
+            failures.append(f"browser cookies: {type(e).__name__}: {e}")
+            print(f"Browser cookie login failed: {e}", file=sys.stderr)
     if jwt:
         try:
             client = WebClient(jwt=jwt)
@@ -202,7 +275,7 @@ def _login(jwt=None, email=None, password=None):
             return client
         except Exception as e:  # expired/invalid cookie, network errors...
             failures.append(f"JWT login: {type(e).__name__}: {e}")
-            print(f"JWT login failed, trying password: {e}", file=sys.stderr)
+            print(f"JWT login failed, trying next method: {e}", file=sys.stderr)
     if email and password:
         try:
             client = WebClient(email=email, password=password)
@@ -213,14 +286,16 @@ def _login(jwt=None, email=None, password=None):
             print(f"Password login failed: {e}", file=sys.stderr)
     if not failures:
         raise ValueError(
-            "Either a JWT (strava_remember_token cookie) or both email and "
-            "password are required to log in to Strava"
+            "Provide STRAVA_COOKIES (browser cookie jar), a JWT, or both email "
+            "and password to log in to Strava"
         )
     raise RuntimeError("Strava web login failed:\n  " + "\n  ".join(failures))
 
 
-def run_strava_web_sync(jwt=None, days=7, only_run=False, email=None, password=None):
-    client = _login(jwt, email, password)
+def run_strava_web_sync(
+    jwt=None, days=7, only_run=False, email=None, password=None, cookies=None
+):
+    client = _login(cookies, jwt, email, password)
 
     session = init_db(SQL_FILE)
     cutoff = time.time() - days * 86400
@@ -320,13 +395,14 @@ if __name__ == "__main__":
     )
     options = parser.parse_args()
 
+    cookies = os.environ.get("STRAVA_COOKIES")
     jwt = options.jwt or options.jwt_opt or os.environ.get("STRAVA_JWT")
     email = options.email or os.environ.get("STRAVA_EMAIL")
     password = options.password or os.environ.get("STRAVA_PASSWORD")
-    if not jwt and not (email and password):
+    if not cookies and not jwt and not (email and password):
         parser.error(
-            "provide a JWT or set --email/--password "
-            "(or STRAVA_JWT / STRAVA_EMAIL+STRAVA_PASSWORD env vars)"
+            "set STRAVA_COOKIES (browser cookie jar), or provide a JWT / "
+            "--email+--password (STRAVA_JWT / STRAVA_EMAIL+STRAVA_PASSWORD env vars)"
         )
 
     run_strava_web_sync(
@@ -335,4 +411,5 @@ if __name__ == "__main__":
         only_run=options.only_run,
         email=email,
         password=password,
+        cookies=cookies,
     )

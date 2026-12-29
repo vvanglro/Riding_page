@@ -162,6 +162,9 @@ jobs:
       - name: Run sync Strava web script
         if: env.RUN_TYPE == 'strava_web'
         env:
+          # STRAVA_COOKIES = JSON cookie jar from a logged-in browser
+          # (must include strava_remember_token, strava_remember_id, _strava4_session)
+          STRAVA_COOKIES: ${{ secrets.STRAVA_COOKIES }}
           STRAVA_JWT: ${{ secrets.STRAVA_JWT }}
           STRAVA_EMAIL: ${{ secrets.STRAVA_EMAIL }}
           STRAVA_PASSWORD: ${{ secrets.STRAVA_PASSWORD }}
